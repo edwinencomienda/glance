@@ -161,8 +161,13 @@ final class Settings {
     }
     /// Bundle identifiers of apps that never appear in the switcher.
     var excludedBundleIDs: [String] {
-        didSet { save(excludedBundleIDs, "excludedBundleIDs") }
+        didSet {
+            excludedBundleIDSet = Set(excludedBundleIDs)
+            save(excludedBundleIDs, "excludedBundleIDs")
+        }
     }
+    /// Pre-built set for O(1) lookups on the ⌘⇥ hot path.
+    @ObservationIgnored private(set) var excludedBundleIDSet: Set<String> = []
 
     static let showDelayRange: ClosedRange<Double> = 0...300
 
@@ -182,7 +187,9 @@ final class Settings {
         thumbnailSize = d.string(forKey: "thumbnailSize").flatMap(ThumbnailSize.init) ?? .medium
         appIconSize = d.string(forKey: "appIconSize").flatMap(AppIconSize.init) ?? .medium
         showTitles = d.object(forKey: "showTitles") as? Bool ?? true
-        excludedBundleIDs = d.stringArray(forKey: "excludedBundleIDs") ?? []
+        let excluded = d.stringArray(forKey: "excludedBundleIDs") ?? []
+        excludedBundleIDs = excluded
+        excludedBundleIDSet = Set(excluded)
         checkForUpdates = d.object(forKey: "checkForUpdates") as? Bool ?? true
     }
 

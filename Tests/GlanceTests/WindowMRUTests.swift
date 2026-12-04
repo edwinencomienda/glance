@@ -68,4 +68,15 @@ final class WindowMRUTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(WindowInfo.appID(1), 0x8000_0000)
         XCTAssertNotEqual(WindowInfo.appID(1), WindowInfo.appID(2))
     }
+
+    func testFilteredOrderWithLiveSetPreservesOtherAppStamps() {
+        // Window 99 (another app on another Space) was recently used.
+        // Opening the same-app switcher (⌘`) lists only window 1, but passes
+        // `live: [1, 2, 99]` so window 99's recency stamp isn't dropped.
+        let mru = WindowMRU()
+        mru.touch(99)
+        _ = mru.order(current: [window(1)], others: [], live: [1, 2, 99])
+        let order = mru.order(current: [window(1), window(2)], others: [window(99)], live: [1, 2, 99])
+        XCTAssertEqual(order.map(\.id), [1, 99, 2])
+    }
 }

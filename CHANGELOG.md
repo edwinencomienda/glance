@@ -7,6 +7,19 @@ for how releases are made.
 
 ## [Unreleased]
 
+### Changed
+
+- Major performance and efficiency overhaul: Space-scoped window listing (~50 ms → ~1 ms),
+  zero SwiftUI/thumbnail work on quick ⌘⇥ taps, cached ScreenCaptureKit filters for
+  near-instant thumbnail refreshes, non-blocking cancellable AX prefetching, cached
+  batched browser-profile lookups, O(1) per-tile SwiftUI updates, and isolated Settings
+  mascot rendering.
+
+### Fixed
+
+- Using the same-app switcher (⌘`) no longer drops recency ordering for other apps'
+  windows on other Spaces.
+
 ## [1.4.0] - 2026-11-09
 
 ### Added

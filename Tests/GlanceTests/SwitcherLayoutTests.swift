@@ -98,4 +98,40 @@ final class SwitcherLayoutTests: XCTestCase {
         layout.badgeScale = 1.4
         XCTAssertGreaterThan(layout.badgeIconSize, medium)
     }
+
+    @MainActor
+    func testSwitcherModelUpdatesTilesInPlaceAndPreservesIdentity() {
+        let windows = [
+            WindowInfo(id: 1, pid: 10, title: "One", appName: "A", bounds: .zero, icon: nil),
+            WindowInfo(id: 2, pid: 10, title: "Two", appName: "A", bounds: .zero, icon: nil),
+            WindowInfo(id: 3, pid: 20, title: "Three", appName: "B", bounds: .zero, icon: nil),
+        ]
+        let layout = SwitcherLayout.make(count: 3, in: screen)
+        let model = SwitcherModel()
+        model.load(windows: windows, thumbnails: [:], browserProfiles: [2: "Work"],
+                   layout: layout, selected: 1, quitMode: false)
+
+        XCTAssertEqual(model.tiles.map(\.selected), [false, true, false])
+        XCTAssertEqual(model.tiles[1].profile, "Work")
+
+        model.setSelected(2)
+        XCTAssertEqual(model.tiles.map(\.selected), [false, false, true])
+
+        model.setHover(0, buttonHot: true)
+        XCTAssertEqual(model.tiles[0].button, TileButtonState(hot: true, quit: false))
+        XCTAssertNil(model.tiles[1].button)
+
+        model.setQuitMode(true)
+        XCTAssertEqual(model.tiles[0].button, TileButtonState(hot: true, quit: true))
+
+        let survivingTile = model.tiles[2]
+        let reduced = [windows[0], windows[2]]
+        let reducedLayout = SwitcherLayout.make(count: 2, in: screen)
+        model.updateTiles(windows: reduced, thumbnails: [:], browserProfiles: [:],
+                          layout: reducedLayout, selected: 1)
+        XCTAssertEqual(model.tiles.map(\.id), [1, 3])
+        XCTAssertTrue(model.tiles[1] === survivingTile, "surviving tiles keep identity for smooth position animation")
+        XCTAssertEqual(model.tiles.map(\.selected), [false, true])
+        XCTAssertNil(model.tiles[0].button)
+    }
 }

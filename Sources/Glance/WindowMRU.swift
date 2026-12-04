@@ -31,7 +31,10 @@ final class WindowMRU {
         ) { [weak self] note in
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
             let pid = app.processIdentifier
-            MainActor.assumeIsolated { _ = self?.appStamps.removeValue(forKey: pid) }
+            MainActor.assumeIsolated {
+                _ = self?.appStamps.removeValue(forKey: pid)
+                WindowList.dropIcon(for: pid)
+            }
         }
     }
 
@@ -52,14 +55,30 @@ final class WindowMRU {
 
     /// Orders `current` (visible Spaces, front-to-back z-order), `others`
     /// (other Spaces, window-server order) and app tiles into one MRU list.
-    func order(current: [WindowInfo], others: [WindowInfo], apps: [WindowInfo] = []) -> [WindowInfo] {
+    /// `live`, when provided, is every window that still exists (before filtering
+    /// to one app), so a filtered switcher doesn't drop stamps of hidden windows.
+    func order(current: [WindowInfo], others: [WindowInfo], apps: [WindowInfo] = [],
+               live: Set<CGWindowID>? = nil) -> [WindowInfo] {
         // The front window on screen is, by definition, the most recent.
         if let front = current.first { touch(front.id) }
-        let live = Set((current + others).map(\.id))
-        stamps = stamps.filter { live.contains($0.key) }
+        if let live {
+            if stamps.count > live.count || !stamps.isEmpty {
+                stamps = stamps.filter { live.contains($0.key) }
+            }
+        } else {
+            var ids = Set<CGWindowID>(minimumCapacity: current.count + others.count)
+            for w in current { ids.insert(w.id) }
+            for w in others { ids.insert(w.id) }
+            stamps = stamps.filter { ids.contains($0.key) }
+        }
 
         // Stable sort by recency; unseen windows keep their base order at the end.
-        let base = current + others + apps
+        var base: [WindowInfo] = []
+        base.reserveCapacity(current.count + others.count + apps.count)
+        base.append(contentsOf: current)
+        base.append(contentsOf: others)
+        base.append(contentsOf: apps)
+
         let stamp = { (w: WindowInfo) in (w.isApp ? self.appStamps[w.pid] : self.stamps[w.id]) ?? 0 }
         let sorted = base.enumerated().sorted { a, b in
             let sa = stamp(a.element), sb = stamp(b.element)
@@ -69,7 +88,8 @@ final class WindowMRU {
         // Within visible Spaces the z-order is authoritative (it also catches window
         // changes inside one app that we never see), so refill the slots held by
         // current-Space windows in z-order.
-        let currentIDs = Set(current.map(\.id))
+        var currentIDs = Set<CGWindowID>(minimumCapacity: current.count)
+        for w in current { currentIDs.insert(w.id) }
         var next = current.makeIterator()
         return sorted.map { currentIDs.contains($0.id) ? next.next()! : $0 }
     }

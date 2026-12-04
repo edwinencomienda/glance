@@ -5,6 +5,9 @@ import AppKit
 /// current Space only.
 enum Spaces {
     private static let allSpacesMask: Int32 = 0x7
+    /// Standard Mission Control window-list option: active windows assigned to
+    /// the queried Spaces (excludes minimized windows and unmapped helpers).
+    private static let spaceWindowsOption: UInt32 = 0x2
 
     private static let connection: Int32? = SkyLight.mainConnection.map { $0() }
 
@@ -13,6 +16,10 @@ enum Spaces {
     struct Layout {
         /// The Space currently shown on each display.
         var visible: Set<UInt64> = []
+        /// Visible Spaces in display order.
+        var visibleOrder: [UInt64] = []
+        /// Every managed Space across all displays.
+        var all: [UInt64] = []
         /// Spaces created by full-screen (or Split View) apps.
         var fullScreen: Set<UInt64> = []
     }
@@ -24,16 +31,43 @@ enum Spaces {
         for display in displays {
             if let current = display["Current Space"] as? [String: Any],
                let id = (current["ManagedSpaceID"] as? NSNumber)?.uint64Value {
-                layout.visible.insert(id)
+                if layout.visible.insert(id).inserted {
+                    layout.visibleOrder.append(id)
+                }
             }
             for space in display["Spaces"] as? [[String: Any]] ?? [] {
-                if (space["type"] as? NSNumber)?.intValue == fullScreenType,
-                   let id = (space["ManagedSpaceID"] as? NSNumber)?.uint64Value {
+                guard let id = (space["ManagedSpaceID"] as? NSNumber)?.uint64Value else { continue }
+                layout.all.append(id)
+                if (space["type"] as? NSNumber)?.intValue == fullScreenType {
                     layout.fullScreen.insert(id)
                 }
             }
         }
         return layout.visible.isEmpty ? nil : layout
+    }
+
+    /// Window IDs assigned to `spaceIDs` in front-to-back WindowServer z-order,
+    /// or `nil` if the private symbol is unavailable.
+    static func windows(on spaceIDs: [UInt64]) -> [CGWindowID]? {
+        guard let connection, let copy = SkyLight.copyWindowsWithOptionsAndTags else { return nil }
+        guard !spaceIDs.isEmpty else { return [] }
+        let spacesCF = spaceIDs.map { NSNumber(value: $0) } as CFArray
+        var setTags: Int64 = 0
+        var clearTags: Int64 = 0
+        guard let raw = copy(connection, 0, spacesCF, spaceWindowsOption, &setTags, &clearTags)?.takeRetainedValue()
+        else { return nil }
+        let count = CFArrayGetCount(raw)
+        var result: [CGWindowID] = []
+        result.reserveCapacity(count)
+        for i in 0..<count {
+            let ptr = CFArrayGetValueAtIndex(raw, i)
+            var wid: Int64 = 0
+            if CFNumberGetValue(unsafeBitCast(ptr, to: CFNumber.self), .sInt64Type, &wid),
+               wid > 0, wid <= Int64(UInt32.max) {
+                result.append(CGWindowID(wid))
+            }
+        }
+        return result
     }
 
     /// Spaces a window belongs to. Empty for helper windows, minimized windows

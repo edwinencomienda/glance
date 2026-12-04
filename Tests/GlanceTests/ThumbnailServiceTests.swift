@@ -13,4 +13,15 @@ final class ThumbnailServiceTests: XCTestCase {
         let cache: [CGWindowID: String] = [1: "a", 2: "b"]
         XCTAssertEqual(ThumbnailService.pruned(cache, keeping: [1]), [1: "a"])
     }
+
+    func testCapturePlanSplitsCachedOnScreenAndOffScreenInOrder() {
+        let plan = ThumbnailService.plan(
+            windowIDs: [10, 20, 30, 40, 50],
+            cachedFilters: [20, 40],
+            onScreenIDs: [10, 20, 50]
+        )
+        XCTAssertEqual(plan.cached, [20, 40])
+        XCTAssertEqual(plan.uncachedOnScreen, [10, 50])
+        XCTAssertEqual(plan.uncachedOffScreen, [30])
+    }
 }

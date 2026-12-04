@@ -69,8 +69,9 @@ struct SettingsView: View {
     @State private var accessibilityGranted = AXIsProcessTrusted()
     @State private var screenRecordingGranted = CGPreflightScreenCaptureAccess()
 
-    @State private var mascotCenter: CGPoint = .zero
-    @State private var look: CGSize = .zero
+    /// Held in a separate observable so pointer movement updates only the mascot's
+    /// eyes rather than re-evaluating every card and `AppChip` on every hover event.
+    @State private var eyes = MascotEyeTracker()
 
     /// Cards' content is 428 pt wide; 10 pt gaps give whole-point tiles for 2 and 3
     /// across (209 / 136 pt), so edges stay crisp on non-Retina displays.
@@ -105,11 +106,11 @@ struct SettingsView: View {
         .coordinateSpace(name: "settings")
         .onContinuousHover(coordinateSpace: .named("settings")) { phase in
             switch phase {
-            case .active(let point): lookAt(point)
-            case .ended: withAnimation(.spring(duration: 0.6)) { look = .zero }
+            case .active(let point): eyes.lookAt(point)
+            case .ended: eyes.reset()
             }
         }
-        .onPreferenceChange(MascotCenterKey.self) { mascotCenter = $0 }
+        .onPreferenceChange(MascotCenterKey.self) { eyes.center = $0 }
         .onReceive(refresh) { _ in refreshStatus() }
         .onAppear { updates.checkIfDue() }
     }
@@ -128,7 +129,7 @@ struct SettingsView: View {
                 .offset(x: 0, y: 40).opacity(0.6)
 
             VStack(spacing: 10) {
-                GlanceMascot(look: look, reduceMotion: reduceMotion)
+                TrackingMascot(eyes: eyes, reduceMotion: reduceMotion)
                     .frame(width: 108)
                     .background(GeometryReader { proxy in
                         Color.clear.preference(key: MascotCenterKey.self,
@@ -417,19 +418,9 @@ struct SettingsView: View {
 
     // MARK: Behaviour
 
-    /// Points the mascot's eyes toward the cursor; closer means a bigger glance.
-    private func lookAt(_ point: CGPoint) {
-        let dx = point.x - mascotCenter.x, dy = point.y - mascotCenter.y
-        let distance = max(hypot(dx, dy), 1)
-        let strength = min(distance / 220, 1)
-        withAnimation(.interactiveSpring(response: 0.25, dampingFraction: 0.8)) {
-            look = CGSize(width: dx / distance * strength, height: dy / distance * strength)
-        }
-    }
-
     /// Regular running apps that aren't excluded yet, sorted by name.
     private var runningApps: [NSRunningApplication] {
-        let excluded = Set(settings.excludedBundleIDs)
+        let excluded = settings.excludedBundleIDSet
         let own = Bundle.main.bundleIdentifier
         return NSWorkspace.shared.runningApplications
             .filter { app in
@@ -465,14 +456,48 @@ struct SettingsView: View {
 
     private func refreshStatus() {
         let status = SMAppService.mainApp.status
-        launchAtLogin = status == .enabled
-        loginNeedsApproval = status == .requiresApproval
-        accessibilityGranted = AXIsProcessTrusted()
-        screenRecordingGranted = CGPreflightScreenCaptureAccess()
+        let login = status == .enabled
+        let approval = status == .requiresApproval
+        let ax = AXIsProcessTrusted()
+        let screen = CGPreflightScreenCaptureAccess()
+        if launchAtLogin != login { launchAtLogin = login }
+        if loginNeedsApproval != approval { loginNeedsApproval = approval }
+        if accessibilityGranted != ax { accessibilityGranted = ax }
+        if screenRecordingGranted != screen { screenRecordingGranted = screen }
     }
 }
 
 // MARK: - Mascot
+
+@MainActor
+@Observable
+private final class MascotEyeTracker {
+    var look: CGSize = .zero
+    @ObservationIgnored var center: CGPoint = .zero
+
+    /// Points the mascot's eyes toward the cursor; closer means a bigger glance.
+    func lookAt(_ point: CGPoint) {
+        let dx = point.x - center.x, dy = point.y - center.y
+        let distance = max(hypot(dx, dy), 1)
+        let strength = min(distance / 220, 1)
+        withAnimation(.interactiveSpring(response: 0.25, dampingFraction: 0.8)) {
+            look = CGSize(width: dx / distance * strength, height: dy / distance * strength)
+        }
+    }
+
+    func reset() {
+        withAnimation(.spring(duration: 0.6)) { look = .zero }
+    }
+}
+
+private struct TrackingMascot: View {
+    let eyes: MascotEyeTracker
+    let reduceMotion: Bool
+
+    var body: some View {
+        GlanceMascot(look: eyes.look, reduceMotion: reduceMotion)
+    }
+}
 
 /// The Glance logo as a live character: a dome with two capsule eyes resting on
 /// a horizon line. `look` (each axis −1…1) shifts the eyes; it blinks now and then.
@@ -709,16 +734,25 @@ private struct AppChip: View {
     let bundleID: String
     let onRemove: () -> Void
     @State private var hovering = false
+    @State private var resolved: (icon: NSImage, name: String)
+
+    init(bundleID: String, onRemove: @escaping () -> Void) {
+        self.bundleID = bundleID
+        self.onRemove = onRemove
+        let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+        let icon = url.map { NSWorkspace.shared.icon(forFile: $0.path) }
+            ?? NSWorkspace.shared.icon(for: .application)
+        let name = url.map { FileManager.default.displayName(atPath: $0.path) }?
+            .replacingOccurrences(of: ".app", with: "") ?? bundleID
+        _resolved = State(initialValue: (icon, name))
+    }
 
     var body: some View {
-        let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
         HStack(spacing: 7) {
-            Image(nsImage: url.map { NSWorkspace.shared.icon(forFile: $0.path) }
-                  ?? NSWorkspace.shared.icon(for: .application))
+            Image(nsImage: resolved.icon)
                 .resizable()
                 .frame(width: 18, height: 18)
-            Text(url.map { FileManager.default.displayName(atPath: $0.path) }?
-                    .replacingOccurrences(of: ".app", with: "") ?? bundleID)
+            Text(resolved.name)
                 .font(.system(size: 12))
                 .lineLimit(1)
                 .truncationMode(.tail)

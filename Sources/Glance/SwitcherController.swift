@@ -99,10 +99,18 @@ final class SwitcherController {
     private var screen: NSScreen?
     /// What `open` built the layout from, so it can be rebuilt when tiles go away.
     private var tileWidth: CGFloat = 0
-    /// Every window this switcher listed, in order, and those whose tiles were
-    /// closed but aren't confirmed gone yet.
+    /// Current layout and selection (tracked here so quick taps never mutate `model`
+    /// or trigger SwiftUI work when the panel is never shown).
+    private var activeLayout = SwitcherLayout.empty
+    private var selectedIndex = 0
+    /// Every window this switcher listed, in order, those currently shown, and those
+    /// whose tiles were closed but aren't confirmed gone yet.
     private var sessionWindows: [WindowInfo] = []
+    private var visibleWindows: [WindowInfo] = []
     private var hiddenIDs: Set<CGWindowID> = []
+    private var sessionLiveIDs: Set<CGWindowID> = []
+    private var sessionOnScreenIDs: Set<CGWindowID> = []
+    private var sessionOtherSpaceIDs: Set<CGWindowID> = []
     /// Bumped on every open, so late close checks can't touch a newer switcher.
     private var sessionID = 0
     private var lastAction: (action: Action, source: Source, time: TimeInterval)?
@@ -171,7 +179,10 @@ final class SwitcherController {
         let flags = event.flags
         switch type {
         case .flagsChanged:
-            if isActive && !flags.contains(shortcut.eventFlag) && (!isDragMode || !isShown) { commit() }
+            if isActive {
+                if isShown { model.setQuitMode(flags.contains(shortcut.quitFlag)) }
+                if !flags.contains(shortcut.eventFlag) && (!isDragMode || !isShown) { commit() }
+            }
             return false
 
         case .keyDown:
@@ -228,10 +239,10 @@ final class SwitcherController {
         case .commit: commit()
         case .left: step(-1)
         case .right: step(1)
-        case .up: step(-model.layout.columns)
-        case .down: step(model.layout.columns)
-        case .closeWindow: if isActive && isShown { closeOrQuit(model.selected, quit: false) }
-        case .quitApp: if isActive && isShown { closeOrQuit(model.selected, quit: true) }
+        case .up: step(-activeLayout.columns)
+        case .down: step(activeLayout.columns)
+        case .closeWindow: if isActive && isShown { closeOrQuit(selectedIndex, quit: false) }
+        case .quitApp: if isActive && isShown { closeOrQuit(selectedIndex, quit: true) }
         }
     }
 
@@ -240,20 +251,26 @@ final class SwitcherController {
     private func open(reverse: Bool, appOnly: Bool = false) {
         var listed = WindowList.current(includeOtherSpaces: settings.spacesScope == .all,
                                         includeApps: settings.showWindowlessApps,
-                                        excluding: Set(settings.excludedBundleIDs))
+                                        excluding: settings.excludedBundleIDSet)
         // NSWorkspace keeps this up to date itself; reading it is no IPC.
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         // Every window that still exists, taken before the same-app and display
-        // filters. Caches are pruned against this, so a filtered switcher doesn't
-        // evict the thumbnails and AX elements of the windows it hides.
-        let live = Set(listed.current.map(\.id)).union(listed.others.map(\.id))
+        // filters. Caches (thumbnails, AX, MRU) are pruned against this, so a
+        // filtered switcher doesn't evict state of the windows it hides.
+        var onScreenIDs = Set<CGWindowID>(minimumCapacity: listed.current.count)
+        for w in listed.current { onScreenIDs.insert(w.id) }
+        var otherIDs = Set<CGWindowID>(minimumCapacity: listed.others.count)
+        for w in listed.others { otherIDs.insert(w.id) }
+        var live = onScreenIDs
+        live.formUnion(otherIDs)
+
         if appOnly {
             guard let frontPID else { return }
             listed.current.removeAll { $0.pid != frontPID }
             listed.others.removeAll { $0.pid != frontPID }
             listed.apps.removeAll { $0.pid != frontPID }
         }
-        var windows = mru.order(current: listed.current, others: listed.others, apps: listed.apps)
+        var windows = mru.order(current: listed.current, others: listed.others, apps: listed.apps, live: live)
 
         let screens = NSScreen.screens
         let frames = screens.map(\.frame)
@@ -270,40 +287,54 @@ final class SwitcherController {
         let iconsOnly = settings.displayStyle == .icons
         let baseWidth = iconsOnly ? settings.thumbnailSize.iconTileWidth : settings.thumbnailSize.width
         tileWidth = (baseWidth * (appOnly ? Self.appModeTileScale : 1)).rounded()
-        let layout = makeLayout(count: windows.count, on: screen)
+        activeLayout = makeLayout(count: windows.count, on: screen)
 
         sessionID += 1
         sessionWindows = windows
+        visibleWindows = windows
         hiddenIDs = []
-        model.windows = windows
-        model.browserProfiles = browserProfiles.cached(for: windows, live: live)
-        model.layout = layout
-        model.thumbnails = iconsOnly ? [:] : thumbnails.cached(for: windows)
-        model.selected = windows.count > 1 ? (reverse ? windows.count - 1 : 1) : 0
+        sessionLiveIDs = live
+        sessionOnScreenIDs = onScreenIDs
+        sessionOtherSpaceIDs = otherIDs
+        selectedIndex = windows.count > 1 ? (reverse ? windows.count - 1 : 1) : 0
 
-        // Warm AX lookups for other-Space windows so switching to one is instant.
-        let otherIDs = Set(listed.others.map(\.id))
-        WindowFocus.prefetch(windows.filter { otherIDs.contains($0.id) }, live: live)
-
-        // Icon mode does not capture window thumbnails.
-        if !iconsOnly {
-            thumbnails.refresh(windows.filter { !$0.isApp }, live: live, maxSize: layout.thumbSize, scale: screen.backingScaleFactor) { [weak self] id, image in
-                self?.model.thumbnails[id] = image
-            }
+        // Quick-tap fast path: only warm the single immediate target if it's on
+        // another Space (plus prune stale AX entries). All remaining other-Space
+        // windows, SwiftUI model population and thumbnail captures wait until
+        // `present()`, so a quick ⌘⇥ tap does zero UI or capture work.
+        let target = windows[selectedIndex]
+        if otherIDs.contains(target.id) {
+            WindowFocus.prefetch([target], live: live)
+        } else {
+            WindowFocus.prefetch([], live: live)
         }
 
         // A drag gets a longer grace so a quick ⌘⇥ switches instead of opening the panel.
         var showDelay = settings.showDelayMs / 1000
         if isDragMode { showDelay = max(showDelay, Self.dragTapGrace) }
-        showTimer = Timer.scheduledTimer(withTimeInterval: showDelay, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.present() }
+        if showDelay <= 0 {
+            present()
+        } else {
+            showTimer = Timer.scheduledTimer(withTimeInterval: showDelay, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.present() }
+            }
         }
 
-        // Watch input state only while the switcher is open (never at idle): ⌘ release,
-        // which the tap can't see under Secure Event Input, or the end of a drag.
+        // Under Secure Event Input (where the tap is blind to flagsChanged) or
+        // in drag mode, start the 60 Hz input poll immediately. Otherwise the
+        // event tap delivers modifier changes with zero delay, and `present()`
+        // starts the safety poll only if the panel actually appears.
+        if isDragMode || IsSecureEventInputEnabled() {
+            startModifierPoll()
+        }
+    }
+
+    private func startModifierPoll() {
+        guard modifierTimer == nil else { return }
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.pollInputState() }
         }
+        if !isDragMode { timer.tolerance = 0.005 }
         RunLoop.main.add(timer, forMode: .common)
         modifierTimer = timer
     }
@@ -319,8 +350,9 @@ final class SwitcherController {
         guard isActive else { return }
         let flags = CGEventSource.flagsState(.combinedSessionState)
         let commandHeld = flags.contains(shortcut.eventFlag)
-        let quitMode = flags.contains(shortcut.quitFlag)
-        if model.quitMode != quitMode { model.quitMode = quitMode }
+        if isShown {
+            model.setQuitMode(flags.contains(shortcut.quitFlag))
+        }
         if isDragMode && !isShown {
             // Still in the quick-tap window: behave like a normal ⌘⇥.
             if !commandHeld {
@@ -344,27 +376,56 @@ final class SwitcherController {
         guard isActive, let screen else { return }
         isShown = true
         if isDragMode { dragStart = NSEvent.mouseLocation }
-        panel.show(size: model.layout.panelSize, on: screen)
+        let iconsOnly = settings.displayStyle == .icons
+        if iconsOnly { thumbnails.clearCache() }
+        let quitMode = CGEventSource.flagsState(.combinedSessionState).contains(shortcut.quitFlag)
+        model.load(
+            windows: visibleWindows,
+            thumbnails: iconsOnly ? [:] : thumbnails.cached(for: visibleWindows),
+            browserProfiles: browserProfiles.cached(for: visibleWindows, live: sessionLiveIDs),
+            layout: activeLayout,
+            selected: selectedIndex,
+            quitMode: quitMode
+        )
+        panel.show(size: activeLayout.panelSize, on: screen)
+
         let session = sessionID
-        browserProfiles.refresh(model.windows) { [weak self] id, name in
-            guard let self, self.isActive, self.sessionID == session,
-                  self.model.windows.contains(where: { $0.id == id }) else { return }
-            self.model.browserProfiles[id] = name
+        if !iconsOnly {
+            let capturable = visibleWindows.filter { !$0.isApp }
+            thumbnails.refresh(capturable, onScreenIDs: sessionOnScreenIDs, live: sessionLiveIDs,
+                               maxSize: activeLayout.thumbSize, scale: screen.backingScaleFactor) { [weak self] id, image in
+                guard let self, self.isActive, self.isShown, self.sessionID == session else { return }
+                self.model.setThumbnail(image, for: id)
+            }
+        }
+
+        // Prefetch AX elements for all remaining other-Space windows in MRU order.
+        if !sessionOtherSpaceIDs.isEmpty {
+            let others = visibleWindows.filter { sessionOtherSpaceIDs.contains($0.id) }
+            if !others.isEmpty { WindowFocus.prefetch(others) }
+        }
+
+        browserProfiles.refresh(visibleWindows) { [weak self] id, name in
+            guard let self, self.isActive, self.isShown, self.sessionID == session else { return }
+            self.model.setProfile(name, for: id)
         }
         // Registered here rather than in open() so a quick tap never pays for them.
         for (action, key, mods) in Self.sessionHotkeys {
             hotkeys.register(id: action.rawValue, keyCode: key, modifiers: mods | shortcut.carbonModifier)
         }
+        startModifierPoll()
     }
 
     private func step(_ delta: Int) {
-        let n = model.windows.count
+        let n = visibleWindows.count
         guard n > 0 else { return }
-        model.selected = ((model.selected + delta) % n + n) % n
-        // The keyboard took over: drop the hover (and its close button) until the
-        // pointer moves again.
-        model.hovered = nil
-        model.buttonHot = false
+        selectedIndex = ((selectedIndex + delta) % n + n) % n
+        if isShown {
+            model.setSelected(selectedIndex)
+            // The keyboard took over: drop the hover (and its close button) until the
+            // pointer moves again.
+            model.clearHover()
+        }
         // Same for a drag: the keyboard's pick wins over the tile the drag sits on,
         // until the drag moves to another tile.
         disarmSpring()
@@ -372,7 +433,7 @@ final class SwitcherController {
 
     private func commit() {
         guard isActive else { return }
-        let target = model.windows.indices.contains(model.selected) ? model.windows[model.selected] : nil
+        let target = visibleWindows.indices.contains(selectedIndex) ? visibleWindows[selectedIndex] : nil
         close()
         if let target {
             mru.touch(target)
@@ -382,7 +443,9 @@ final class SwitcherController {
 
     private func close() {
         isActive = false
+        thumbnails.cancel()
         browserProfiles.cancel()
+        WindowFocus.cancelPrefetch()
         showTimer?.invalidate()
         showTimer = nil
         modifierTimer?.invalidate()
@@ -393,11 +456,13 @@ final class SwitcherController {
         isDragMode = false
         isShown = false
         isAppMode = false
-        model.hovered = nil
-        model.buttonHot = false
-        model.quitMode = false
+        model.reset()
         sessionWindows = []
+        visibleWindows = []
         hiddenIDs = []
+        sessionLiveIDs = []
+        sessionOnScreenIDs = []
+        sessionOtherSpaceIDs = []
         for (action, _, _) in Self.sessionHotkeys { hotkeys.unregister(id: action.rawValue) }
         panel.orderOut(nil)
     }
@@ -406,23 +471,25 @@ final class SwitcherController {
 
     private func hover(at point: CGPoint) {
         guard isActive, !isDragMode else { return }
-        let hit = model.layout.hit(at: point)
+        let hit = activeLayout.hit(at: point)
         let hovered = hit?.index, hot = hit.map { if case .button = $0 { true } else { false } } ?? false
-        if model.hovered != hovered { model.hovered = hovered }
-        if model.buttonHot != hot { model.buttonHot = hot }
-        if let hovered, model.selected != hovered { model.selected = hovered }
+        model.setHover(hovered, buttonHot: hot)
+        if let hovered, selectedIndex != hovered {
+            selectedIndex = hovered
+            model.setSelected(hovered)
+        }
     }
 
     private func mouseExited() {
-        model.hovered = nil
-        model.buttonHot = false
+        model.clearHover()
     }
 
     private func click(at point: CGPoint) {
-        guard isActive, let hit = model.layout.hit(at: point) else { return }
-        model.selected = hit.index
+        guard isActive, let hit = activeLayout.hit(at: point) else { return }
+        selectedIndex = hit.index
+        model.setSelected(hit.index)
         if case .button(let index) = hit {
-            closeOrQuit(index, quit: model.quitMode || model.windows[index].isApp)
+            closeOrQuit(index, quit: model.quitMode || visibleWindows[index].isApp)
         } else {
             commit()
         }
@@ -437,14 +504,14 @@ final class SwitcherController {
     /// window turns out to still be open (no close button, a cancelled "Save
     /// changes?", an app that refused to quit), its tile comes back.
     private func closeOrQuit(_ index: Int, quit: Bool) {
-        guard model.windows.indices.contains(index) else { return }
-        let window = model.windows[index]
+        guard visibleWindows.indices.contains(index) else { return }
+        let window = visibleWindows[index]
         let session = sessionID
         // An app tile has no window to close; only quitting applies.
         if window.isApp && !quit { NSSound.beep(); return }
         if quit {
             guard WindowFocus.quit(pid: window.pid) else { NSSound.beep(); return }
-            let ids = Set(model.windows.filter { $0.pid == window.pid }.map(\.id))
+            let ids = Set(visibleWindows.filter { $0.pid == window.pid }.map(\.id))
             hide(ids)
             confirmGone(ids, session: session, checks: [0.5, 1.5, 4])
         } else {
@@ -472,11 +539,17 @@ final class SwitcherController {
                 guard !pending.isEmpty else { return }
                 let listed = WindowList.current(includeOtherSpaces: self.settings.spacesScope == .all,
                                                 includeApps: self.settings.showWindowlessApps,
-                                                excluding: Set(self.settings.excludedBundleIDs))
-                let still = pending.intersection(Set((listed.current + listed.others + listed.apps).map(\.id)))
+                                                excluding: self.settings.excludedBundleIDSet)
+                var still = Set<CGWindowID>()
+                for w in listed.current where pending.contains(w.id) { still.insert(w.id) }
+                for w in listed.others where pending.contains(w.id) { still.insert(w.id) }
+                for w in listed.apps where pending.contains(w.id) { still.insert(w.id) }
+                let gone = pending.subtracting(still)
                 // Gone for good: forget them, so a later restore can't bring them back.
-                self.sessionWindows.removeAll { pending.subtracting(still).contains($0.id) }
-                self.hiddenIDs.subtract(pending.subtracting(still))
+                if !gone.isEmpty {
+                    self.sessionWindows.removeAll { gone.contains($0.id) }
+                    self.hiddenIDs.subtract(gone)
+                }
                 if n == checks.count - 1, !still.isEmpty { self.unhide(still) }
             }
         }
@@ -496,19 +569,27 @@ final class SwitcherController {
     /// in) and the panel to its new size.
     private func updateTiles() {
         let visible = sessionWindows.filter { !hiddenIDs.contains($0.id) }
-        guard visible.map(\.id) != model.windows.map(\.id) else { return }
+        guard visible.map(\.id) != visibleWindows.map(\.id) else { return }
         guard !visible.isEmpty, let screen else { close(); return }
-        let selectedID = model.windows.indices.contains(model.selected) ? model.windows[model.selected].id : nil
+        let selectedID = visibleWindows.indices.contains(selectedIndex) ? visibleWindows[selectedIndex].id : nil
         let layout = makeLayout(count: visible.count, on: screen)
-        withAnimation(.easeOut(duration: Self.closeAnimation)) {
-            model.windows = visible
-            model.layout = layout
-            model.selected = visible.firstIndex { $0.id == selectedID } ?? min(model.selected, visible.count - 1)
-            // Tiles moved; the next mouse move puts the button back under the pointer.
-            model.hovered = nil
-            model.buttonHot = false
+        visibleWindows = visible
+        activeLayout = layout
+        selectedIndex = visible.firstIndex { $0.id == selectedID } ?? min(selectedIndex, visible.count - 1)
+
+        if isShown {
+            let iconsOnly = settings.displayStyle == .icons
+            withAnimation(.easeOut(duration: Self.closeAnimation)) {
+                model.updateTiles(
+                    windows: visible,
+                    thumbnails: iconsOnly ? [:] : thumbnails.cached(for: visible),
+                    browserProfiles: browserProfiles.cached(for: visible, live: sessionLiveIDs),
+                    layout: layout,
+                    selected: selectedIndex
+                )
+            }
+            panel.resize(to: layout.panelSize, duration: Self.closeAnimation)
         }
-        if isShown { panel.resize(to: layout.panelSize, duration: Self.closeAnimation) }
     }
 
     // MARK: - Drag & drop (spring-loading)
@@ -524,15 +605,16 @@ final class SwitcherController {
             dragStart = nil
         }
         let index = panel.contentPoint(fromScreen: location)
-            .flatMap { model.layout.index(at: $0) }
-            .flatMap { model.windows.indices.contains($0) ? $0 : nil }
-        let id = index.map { model.windows[$0].id }
+            .flatMap { activeLayout.index(at: $0) }
+            .flatMap { visibleWindows.indices.contains($0) ? $0 : nil }
+        let id = index.map { visibleWindows[$0].id }
         guard id != springWindow else { return }
 
         springWindow = id
         disarmSpring()
         guard let index else { return }
-        model.selected = index
+        selectedIndex = index
+        model.setSelected(index)
         // Arm only; the input poll switches once ⌘ is released, so the window never
         // jumps forward while you're still holding the shortcut.
         springTimer = Timer.scheduledTimer(withTimeInterval: Self.springLoadDelay, repeats: false) { [weak self] _ in
@@ -549,8 +631,8 @@ final class SwitcherController {
     /// The drag finished: dropped on a tile focuses that window; anywhere else cancels.
     private func dragEnded() {
         if let point = panel.contentPoint(fromScreen: NSEvent.mouseLocation),
-           let index = model.layout.index(at: point) {
-            model.selected = index
+           let index = activeLayout.index(at: point) {
+            selectedIndex = index
             commit()
         } else {
             close()
@@ -566,11 +648,11 @@ final class SwitcherController {
            let index = Displays.screenIndex(for: active.bounds, in: frames) {
             return screens[index]
         }
-        return Self.screenUnderMouse()
+        return Self.screenUnderMouse(in: screens)
     }
 
-    private static func screenUnderMouse() -> NSScreen {
+    private static func screenUnderMouse(in screens: [NSScreen]) -> NSScreen {
         let p = NSEvent.mouseLocation
-        return NSScreen.screens.first { NSMouseInRect(p, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens[0]
+        return screens.first { NSMouseInRect(p, $0.frame, false) } ?? NSScreen.main ?? screens[0]
     }
 }

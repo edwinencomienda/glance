@@ -1,19 +1,187 @@
 import AppKit
 import Observation
 
+/// State of the corner close / quit button on a hovered tile.
+struct TileButtonState: Equatable {
+    let hot: Bool
+    let quit: Bool
+}
+
+/// Per-tile observable state so selection, hover, thumbnail and profile updates
+/// invalidate only the 1–2 affected `TileView`s rather than the entire grid.
+@MainActor
+@Observable
+final class TileModel: Identifiable {
+    let id: CGWindowID
+    var window: WindowInfo
+    var image: CGImage?
+    var profile: String?
+    var frame: CGRect
+    var thumbSize: CGSize
+    var badgeSize: CGFloat
+    var titleHeight: CGFloat
+    var iconsOnly: Bool
+    var selected: Bool
+    var button: TileButtonState?
+
+    init(window: WindowInfo, image: CGImage?, profile: String?, frame: CGRect,
+         layout: SwitcherLayout, selected: Bool, button: TileButtonState?) {
+        self.id = window.id
+        self.window = window
+        self.image = image
+        self.profile = profile
+        self.frame = frame
+        self.thumbSize = layout.thumbSize
+        self.badgeSize = layout.badgeIconSize
+        self.titleHeight = layout.titleHeight
+        self.iconsOnly = layout.iconsOnly
+        self.selected = selected
+        self.button = button
+    }
+}
+
+@MainActor
 @Observable
 final class SwitcherModel {
-    var windows: [WindowInfo] = []
-    var thumbnails: [CGWindowID: CGImage] = [:]
-    var browserProfiles: [CGWindowID: String] = [:]
-    var selected = 0
-    var layout = SwitcherLayout.empty
-    /// The tile under the pointer, which shows the close (or quit) button.
-    var hovered: Int?
-    /// The pointer is on the hovered tile's button.
-    var buttonHot = false
-    /// The quit modifier is held: the button quits the app instead of closing the window.
-    var quitMode = false
+    private(set) var tiles: [TileModel] = []
+    private(set) var layout = SwitcherLayout.empty
+
+    @ObservationIgnored private var tileByID: [CGWindowID: TileModel] = [:]
+    @ObservationIgnored private(set) var selected = 0
+    @ObservationIgnored private(set) var hovered: Int?
+    @ObservationIgnored private(set) var buttonHot = false
+    @ObservationIgnored private(set) var quitMode = false
+
+    /// Populates the grid for a new panel presentation (replaces any prior tiles).
+    func load(windows: [WindowInfo], thumbnails: [CGWindowID: CGImage],
+              browserProfiles: [CGWindowID: String], layout: SwitcherLayout,
+              selected: Int, quitMode: Bool) {
+        self.layout = layout
+        self.selected = selected
+        self.hovered = nil
+        self.buttonHot = false
+        self.quitMode = quitMode
+
+        var newTiles: [TileModel] = []
+        newTiles.reserveCapacity(windows.count)
+        var newByID: [CGWindowID: TileModel] = [:]
+        newByID.reserveCapacity(windows.count)
+
+        for (index, window) in windows.enumerated() {
+            guard let frame = layout.tileFrame(at: index) else { continue }
+            let tile = TileModel(
+                window: window,
+                image: thumbnails[window.id],
+                profile: browserProfiles[window.id],
+                frame: frame,
+                layout: layout,
+                selected: index == selected,
+                button: nil
+            )
+            newTiles.append(tile)
+            newByID[window.id] = tile
+        }
+        self.tiles = newTiles
+        self.tileByID = newByID
+    }
+
+    /// Updates visible tiles in place (e.g. after closing a window or restoring one),
+    /// reusing existing `TileModel` instances so SwiftUI animates positions smoothly.
+    func updateTiles(windows: [WindowInfo], thumbnails: [CGWindowID: CGImage],
+                     browserProfiles: [CGWindowID: String], layout: SwitcherLayout,
+                     selected: Int) {
+        self.layout = layout
+        self.selected = selected
+        self.hovered = nil
+        self.buttonHot = false
+
+        var newTiles: [TileModel] = []
+        newTiles.reserveCapacity(windows.count)
+        var newByID: [CGWindowID: TileModel] = [:]
+        newByID.reserveCapacity(windows.count)
+
+        for (index, window) in windows.enumerated() {
+            guard let frame = layout.tileFrame(at: index) else { continue }
+            let isSelected = index == selected
+            if let existing = tileByID[window.id] {
+                if existing.window != window { existing.window = window }
+                if existing.frame != frame { existing.frame = frame }
+                if existing.thumbSize != layout.thumbSize { existing.thumbSize = layout.thumbSize }
+                if existing.badgeSize != layout.badgeIconSize { existing.badgeSize = layout.badgeIconSize }
+                if existing.titleHeight != layout.titleHeight { existing.titleHeight = layout.titleHeight }
+                if existing.iconsOnly != layout.iconsOnly { existing.iconsOnly = layout.iconsOnly }
+                if existing.selected != isSelected { existing.selected = isSelected }
+                if existing.button != nil { existing.button = nil }
+                newTiles.append(existing)
+                newByID[window.id] = existing
+            } else {
+                let tile = TileModel(
+                    window: window,
+                    image: thumbnails[window.id],
+                    profile: browserProfiles[window.id],
+                    frame: frame,
+                    layout: layout,
+                    selected: isSelected,
+                    button: nil
+                )
+                newTiles.append(tile)
+                newByID[window.id] = tile
+            }
+        }
+        self.tiles = newTiles
+        self.tileByID = newByID
+    }
+
+    func setSelected(_ newIndex: Int) {
+        guard newIndex != selected else { return }
+        if tiles.indices.contains(selected) { tiles[selected].selected = false }
+        selected = newIndex
+        if tiles.indices.contains(newIndex) { tiles[newIndex].selected = true }
+    }
+
+    func setHover(_ newHovered: Int?, buttonHot newHot: Bool) {
+        guard hovered != newHovered || buttonHot != newHot else { return }
+        let oldHovered = hovered
+        hovered = newHovered
+        buttonHot = newHot
+        if let oldHovered, oldHovered != newHovered, tiles.indices.contains(oldHovered) {
+            tiles[oldHovered].button = nil
+        }
+        if let newHovered, tiles.indices.contains(newHovered) {
+            let tile = tiles[newHovered]
+            let state = TileButtonState(hot: newHot, quit: quitMode || tile.window.isApp)
+            if tile.button != state { tile.button = state }
+        }
+    }
+
+    func setQuitMode(_ newQuitMode: Bool) {
+        guard quitMode != newQuitMode else { return }
+        quitMode = newQuitMode
+        if let hovered, tiles.indices.contains(hovered) {
+            let tile = tiles[hovered]
+            let state = TileButtonState(hot: buttonHot, quit: newQuitMode || tile.window.isApp)
+            if tile.button != state { tile.button = state }
+        }
+    }
+
+    func setThumbnail(_ image: CGImage, for id: CGWindowID) {
+        guard let tile = tileByID[id] else { return }
+        tile.image = image
+    }
+
+    func setProfile(_ name: String?, for id: CGWindowID) {
+        guard let tile = tileByID[id], tile.profile != name else { return }
+        tile.profile = name
+    }
+
+    func clearHover() {
+        setHover(nil, buttonHot: false)
+    }
+
+    func reset() {
+        clearHover()
+        quitMode = false
+    }
 }
 
 /// What the pointer is over.

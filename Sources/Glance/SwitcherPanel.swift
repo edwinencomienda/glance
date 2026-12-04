@@ -71,11 +71,17 @@ final class SwitcherPanel: NSPanel {
         let m = Self.shadowMargin
         let origin = CGPoint(x: (vf.midX - size.width / 2).rounded() - m,
                              y: (vf.midY - size.height / 2).rounded() - m)
+        chrome.content.state = .active
         setFrame(CGRect(origin: origin, size: CGSize(width: size.width + 2 * m, height: size.height + 2 * m)),
                  display: false)
         chrome.frame = CGRect(x: m, y: m, width: size.width, height: size.height)
         alphaValue = 1
         orderFrontRegardless()
+    }
+
+    override func orderOut(_ sender: Any?) {
+        super.orderOut(sender)
+        chrome.content.state = .inactive
     }
 
     /// Resizes the visible panel around its current centre, animated to match the
@@ -110,7 +116,7 @@ private final class PanelChrome: NSView {
         let effect = NSVisualEffectView()
         effect.material = .popover          // adapts to light and dark mode
         effect.blendingMode = .behindWindow
-        effect.state = .active
+        effect.state = .inactive
         effect.wantsLayer = true
         effect.layer?.cornerRadius = SwitcherPanel.cornerRadius
         effect.layer?.cornerCurve = .continuous
@@ -121,6 +127,7 @@ private final class PanelChrome: NSView {
 
     private let shadowLayer = CALayer()
     private let hairline = CAShapeLayer()
+    private var lastBounds: CGRect = .zero
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -140,6 +147,8 @@ private final class PanelChrome: NSView {
     override func layout() {
         super.layout()
         content.frame = bounds
+        guard bounds != lastBounds else { return }
+        lastBounds = bounds
         let path = Self.continuousPath(bounds, radius: SwitcherPanel.cornerRadius)
         CATransaction.begin()
         CATransaction.setDisableActions(true)

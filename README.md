@@ -109,16 +109,20 @@ falls back to ad-hoc signing, and you'll need to re-grant after each rebuild. Se
 
 ## How it stays fast
 
-- **Window list**: two `CGWindowListCopyWindowInfo` calls plus a cheap Space
-  lookup per window, about 5 ms for every window on every Space. Windows are
-  ordered most recently used first. No per-app Accessibility IPC on open.
+- **Window list**: Space-scoped window IDs plus `CGWindowListCreateDescriptionFromArray`,
+  around 1 ms for every window on every Space (with a `CGWindowListCopyWindowInfo`
+  fallback). Windows are ordered most recently used first. No per-app Accessibility
+  IPC on open.
 - **Browser profiles**: Chrome and Microsoft Edge tiles show a profile-name badge
   when the browser exposes a label. Badges stay on one line and omit Edge’s “Profile”
-  suffix. Labels are resolved asynchronously after the panel appears.
-- **Delayed panel**: the panel appears after 70 ms, so a quick tap never draws.
-- **Thumbnails**: captured in parallel with ScreenCaptureKit, at the exact pixel
-  size shown. Cached per window, so the panel opens with the last frame and
-  updates in place.
+  suffix. Labels are resolved asynchronously after the panel appears and cached per
+  window.
+- **Delayed panel**: the panel appears after 70 ms, so a quick tap does zero
+  drawing, SwiftUI layout, or thumbnail capture.
+- **Thumbnails**: captured with ScreenCaptureKit at the exact pixel size shown,
+  reusing cached `SCContentFilter`s to skip expensive full-system window scans.
+  Cached per window, so the panel opens with the last frame and updates in place,
+  and cancelled immediately when the switcher closes.
 - **Geometry**: computed once up front. The panel is sized in one step, and
   mouse hit-testing is plain arithmetic.
 - **Focusing**: runs on a background queue with a 250 ms AX timeout, so a hung

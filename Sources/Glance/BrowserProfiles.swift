@@ -5,9 +5,20 @@ import ApplicationServices
 /// calls run off the main thread and never delay a quick switch.
 @MainActor
 final class BrowserProfiles {
+    struct CacheEntry: Equatable {
+        let pid: pid_t
+        let name: String?
+        let timestamp: TimeInterval
+    }
+
+    /// Re-check negative (no-badge) windows after this long in case a second
+    /// profile is created while the browser stays open. Found profile names stay
+    /// cached for the lifetime of the window.
+    nonisolated static let negativeCacheTTL: TimeInterval = 30
+
     private var task: Task<Void, Never>?
     private var generation = 0
-    private var cache: [CGWindowID: (pid: pid_t, name: String)] = [:]
+    private var cache: [CGWindowID: CacheEntry] = [:]
 
     func cancel() { task?.cancel(); task = nil; generation += 1 }
 
@@ -15,7 +26,9 @@ final class BrowserProfiles {
         cache = cache.filter { live.contains($0.key) }
         var result: [CGWindowID: String] = [:]
         for window in windows {
-            if let entry = cache[window.id], entry.pid == window.pid { result[window.id] = entry.name }
+            if let entry = cache[window.id], entry.pid == window.pid, let name = entry.name {
+                result[window.id] = name
+            }
         }
         return result
     }
@@ -26,20 +39,38 @@ final class BrowserProfiles {
             guard let id = app.bundleIdentifier, Self.browserIDs.contains(id) else { return nil }
             return app.processIdentifier
         })
-        let candidates = windows.filter { !$0.isApp && supported.contains($0.pid) }
+        guard !supported.isEmpty else { return }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let candidates = windows.filter { window in
+            guard !window.isApp, supported.contains(window.pid) else { return false }
+            if let entry = cache[window.id], Self.isFresh(entry, pid: window.pid, now: now) {
+                return false
+            }
+            return true
+        }
+        guard !candidates.isEmpty else { return }
+
         let currentGeneration = generation
         task = Task.detached(priority: .utility) { [weak self] in
             for window in candidates {
                 guard !Task.isCancelled else { return }
                 let name = Self.profile(for: window)
                 guard !Task.isCancelled, let self else { return }
+                let timestamp = ProcessInfo.processInfo.systemUptime
                 await MainActor.run {
                     guard self.generation == currentGeneration else { return }
-                    self.cache[window.id] = name.map { (window.pid, $0) }
+                    self.cache[window.id] = CacheEntry(pid: window.pid, name: name, timestamp: timestamp)
                     onProfile(window.id, name)
                 }
             }
         }
+    }
+
+    nonisolated static func isFresh(_ entry: CacheEntry, pid: pid_t, now: TimeInterval) -> Bool {
+        guard entry.pid == pid else { return false }
+        if entry.name != nil { return true }
+        return now - entry.timestamp < negativeCacheTTL
     }
 
     private nonisolated static let browserIDs: Set<String> = [
@@ -47,6 +78,15 @@ final class BrowserProfiles {
         "com.microsoft.edgemac", "com.microsoft.edgemac.Beta", "com.microsoft.edgemac.Dev", "com.microsoft.edgemac.Canary"
     ]
     private nonisolated static let avatarClasses: Set<String> = ["AvatarToolbarButton", "EdgeAvatarToolbarButton"]
+    private nonisolated static let skipRoles: Set<String> = [
+        "AXWebArea", "AXScrollArea", "AXTabGroup", "AXStaticText", "AXImage", "AXMenuBar", "AXMenu", "AXSheet", "AXDrawer"
+    ]
+    private nonisolated static let queryAttributes: CFArray = [
+        "AXDOMClassList" as CFString,
+        kAXRoleAttribute as CFString,
+        kAXTitleAttribute as CFString,
+        kAXChildrenAttribute as CFString,
+    ] as CFArray
 
     nonisolated static func label(classes: [String], title: String) -> String? {
         guard !avatarClasses.isDisjoint(with: classes) else { return nil }
@@ -58,28 +98,27 @@ final class BrowserProfiles {
         return name.isEmpty ? nil : name
     }
 
-    private nonisolated static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
-        return value
-    }
-
     private nonisolated static func profile(for window: WindowInfo) -> String? {
         guard let root = AXWindowResolver.element(for: window) else { return nil }
-        let deadline = Date().addingTimeInterval(0.35)
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ 350_000_000 // 350 ms
         var pending: [(AXUIElement, Int)] = [(root, 0)]
         var visited = 0
-        while let (element, depth) = pending.popLast(), visited < 250, Date() < deadline, !Task.isCancelled {
+        while let (element, depth) = pending.popLast(), visited < 250,
+              DispatchTime.now().uptimeNanoseconds < deadline, !Task.isCancelled {
             visited += 1
             AXUIElementSetMessagingTimeout(element, 0.1)
-            if let classes = attribute(element, "AXDOMClassList") as? [String],
-               !avatarClasses.isDisjoint(with: classes) {
-                return label(classes: classes, title: attribute(element, kAXTitleAttribute) as? String ?? "")
+            // Fetch class list, role, title and children in one Mach IPC instead of 4.
+            var rawValues: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(
+                element, queryAttributes, AXCopyMultipleAttributeOptions(rawValue: 0), &rawValues
+            ) == .success, let values = rawValues as? [Any], values.count == 4 else { continue }
+
+            if let classes = values[0] as? [String], !avatarClasses.isDisjoint(with: classes) {
+                return label(classes: classes, title: values[2] as? String ?? "")
             }
-            let role = attribute(element, kAXRoleAttribute) as? String
-            if role == "AXWebArea" || role == "AXScrollArea" || role == "AXTabGroup" { continue }
-            if depth < 10, let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] {
-                pending.append(contentsOf: children.reversed().map { ($0, depth + 1) })
+            if let role = values[1] as? String, skipRoles.contains(role) { continue }
+            if depth < 10, let children = values[3] as? [AXUIElement] {
+                for child in children.reversed() { pending.append((child, depth + 1)) }
             }
         }
         return nil

@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import os
 
 
 /// Private SkyLight entry points, resolved at runtime so a missing symbol degrades
@@ -20,6 +21,9 @@ enum SkyLight {
     typealias MainConnectionFn = @convention(c) () -> Int32
     typealias SpacesForWindowsFn = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
     typealias ManagedDisplaySpacesFn = @convention(c) (Int32) -> Unmanaged<CFArray>?
+    typealias WindowsWithOptionsAndTagsFn = @convention(c) (
+        Int32, UInt32, CFArray, UInt32, UnsafeMutablePointer<Int64>, UnsafeMutablePointer<Int64>
+    ) -> Unmanaged<CFArray>?
 
     static let setFrontProcess = sym("_SLPSSetFrontProcessWithOptions", as: SetFrontFn.self)
     static let postEventRecord = sym("SLPSPostEventRecordTo", as: PostEventFn.self)
@@ -28,6 +32,8 @@ enum SkyLight {
     static let mainConnection = sym("CGSMainConnectionID", as: MainConnectionFn.self)
     static let copySpacesForWindows = sym("CGSCopySpacesForWindows", as: SpacesForWindowsFn.self)
     static let copyManagedDisplaySpaces = sym("CGSCopyManagedDisplaySpaces", as: ManagedDisplaySpacesFn.self)
+    static let copyWindowsWithOptionsAndTags = sym("SLSCopyWindowsWithOptionsAndTags", as: WindowsWithOptionsAndTagsFn.self)
+        ?? sym("CGSCopyWindowsWithOptionsAndTags", as: WindowsWithOptionsAndTagsFn.self)
     // GetProcessForPID is deprecated (not removed); look it up dynamically to avoid the warning.
     static let getProcessForPID: GetPSNFn? = {
         guard let h = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY),
@@ -82,13 +88,18 @@ enum NativeSwitcher {
 
 enum WindowFocus {
     private static let queue = DispatchQueue(label: "glance.focus", qos: .userInteractive)
-    /// Close requests get their own queue so they never wait behind `prefetch`'s
-    /// lookups of windows on other Spaces.
+    /// Prefetch runs on its own queue with generation-based cancellation so focus
+    /// never stalls behind remote-token scans of other-Space windows.
+    private static let prefetchQueue = DispatchQueue(label: "glance.prefetch", qos: .userInitiated)
+    private static let prefetchGen = OSAllocatedUnfairLock(initialState: UInt64(0))
+    /// Close requests get their own queue so they never wait behind `focus` or
+    /// `prefetch` lookups of windows on other Spaces.
     private static let closeQueue = DispatchQueue(label: "glance.close", qos: .userInteractive)
 
     /// Brings a specific window to front, switching Spaces if it lives on another
     /// one. Runs off the main thread so a hung app can never stall the switcher UI.
     static func focus(_ window: WindowInfo) {
+        cancelPrefetch()
         if window.isApp {
             DispatchQueue.main.async { MainActor.assumeIsolated { restore(pid: window.pid) } }
             return
@@ -175,13 +186,28 @@ enum WindowFocus {
         return app.terminate()
     }
 
-    /// Resolves AX elements for windows on other Spaces ahead of time (called when
-    /// the switcher opens, in MRU order), so choosing one doesn't wait for a token
-    /// scan. Also forgets elements of windows that no longer exist.
-    static func prefetch(_ windows: [WindowInfo], live: Set<CGWindowID>) {
-        queue.async {
-            AXWindowResolver.prune(keeping: live)
-            for window in windows { _ = AXWindowResolver.element(for: window) }
+    /// Cancels any in-flight AX prefetch so it stops burning CPU or contending
+    /// with focus once the switcher closes.
+    static func cancelPrefetch() {
+        prefetchGen.withLock { $0 &+= 1 }
+    }
+
+    /// Resolves AX elements for windows on other Spaces ahead of time (in MRU
+    /// order), so choosing one doesn't wait for a token scan. Runs on its own
+    /// cancellable queue so it never delays `focus`. Also forgets elements of
+    /// windows that no longer exist when `live` is provided.
+    static func prefetch(_ windows: [WindowInfo], live: Set<CGWindowID>? = nil) {
+        let gen = prefetchGen.withLock { g -> UInt64 in
+            g &+= 1
+            return g
+        }
+        guard !windows.isEmpty || live != nil else { return }
+        prefetchQueue.async {
+            if let live { AXWindowResolver.prune(keeping: live) }
+            guard !windows.isEmpty else { return }
+            AXWindowResolver.prefetch(windows) {
+                prefetchGen.withLock { $0 == gen }
+            }
         }
     }
 
@@ -190,16 +216,19 @@ enum WindowFocus {
     private static func makeKeyWindow(_ psn: inout ProcessSerialNumber, _ windowID: CGWindowID) {
         guard let post = SkyLight.postEventRecord else { return }
         var wid = windowID
-        for kind: UInt8 in [0x01, 0x02] {
-            var bytes = [UInt8](repeating: 0, count: 0xF8)
-            bytes[0x04] = 0xF8
-            bytes[0x08] = kind
-            bytes[0x3A] = 0x10
-            withUnsafeBytes(of: &wid) { src in
-                for i in 0..<4 { bytes[0x3C + i] = src[i] }
-            }
-            for i in 0x20..<0x30 { bytes[i] = 0xFF }
-            bytes.withUnsafeMutableBufferPointer { _ = post(&psn, $0.baseAddress!) }
+        var bytes = [UInt8](repeating: 0, count: 0xF8)
+        bytes[0x04] = 0xF8
+        bytes[0x3A] = 0x10
+        withUnsafeBytes(of: &wid) { src in
+            for i in 0..<4 { bytes[0x3C + i] = src[i] }
+        }
+        for i in 0x20..<0x30 { bytes[i] = 0xFF }
+        bytes.withUnsafeMutableBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            base[0x08] = 0x01
+            _ = post(&psn, base)
+            base[0x08] = 0x02
+            _ = post(&psn, base)
         }
     }
 }

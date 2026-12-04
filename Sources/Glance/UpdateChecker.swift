@@ -96,7 +96,9 @@ final class UpdateChecker {
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("Glance/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
         // Ephemeral: no cookies, cache or credentials stored.
-        let (data, response) = try await URLSession(configuration: .ephemeral).data(for: request)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
         struct Release: Decodable { let tag_name: String }
         guard let version = AppVersion(try JSONDecoder().decode(Release.self, from: data).tag_name) else {

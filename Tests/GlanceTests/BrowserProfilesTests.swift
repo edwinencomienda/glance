@@ -12,4 +12,14 @@ final class BrowserProfilesTests: XCTestCase {
         XCTAssertEqual(BrowserProfiles.label(classes: ["EdgeAvatarToolbarButton"], title: "Profile"), "Profile")
     }
 
+    func testCacheFreshnessPolicy() {
+        let positive = BrowserProfiles.CacheEntry(pid: 100, name: "Work", timestamp: 10)
+        XCTAssertTrue(BrowserProfiles.isFresh(positive, pid: 100, now: 10_000))
+        XCTAssertFalse(BrowserProfiles.isFresh(positive, pid: 200, now: 11))
+
+        let negative = BrowserProfiles.CacheEntry(pid: 100, name: nil, timestamp: 10)
+        XCTAssertTrue(BrowserProfiles.isFresh(negative, pid: 100, now: 10 + BrowserProfiles.negativeCacheTTL - 1))
+        XCTAssertFalse(BrowserProfiles.isFresh(negative, pid: 100, now: 10 + BrowserProfiles.negativeCacheTTL))
+        XCTAssertFalse(BrowserProfiles.isFresh(negative, pid: 200, now: 11))
+    }
 }

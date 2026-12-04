@@ -4,61 +4,33 @@ struct SwitcherView: View {
     let model: SwitcherModel
 
     var body: some View {
-        let layout = model.layout
+        let size = model.layout.panelSize
         // Tiles are placed by `SwitcherLayout.tileFrame` and keyed by window, so
         // when one is closed it fades out and the others slide into place.
+        // Each `TileView` observes only its own `TileModel`, so selection, hover,
+        // thumbnail and profile updates never re-evaluate this grid.
         ZStack(alignment: .topLeading) {
-            ForEach(Array(model.windows.enumerated()), id: \.element.id) { index, window in
-                if let frame = layout.tileFrame(at: index) {
-                    TileView(
-                        window: window,
-                        image: model.thumbnails[window.id],
-                        profile: model.browserProfiles[window.id],
-                        thumbSize: layout.thumbSize,
-                        badgeSize: layout.badgeIconSize,
-                        titleHeight: layout.titleHeight,
-                        iconsOnly: layout.iconsOnly,
-                        selected: index == model.selected,
-                        button: model.hovered == index
-                            // An app tile has no window to close: its button quits.
-                            ? TileButton(hot: model.buttonHot, quit: model.quitMode || window.isApp) : nil
-                    )
-                    .equatable()
-                    .position(x: frame.midX, y: frame.midY)
+            ForEach(model.tiles) { tile in
+                TileView(tile: tile)
                     .transition(.scale(scale: 0.85).combined(with: .opacity))
-                }
             }
         }
-        .frame(width: layout.panelSize.width, height: layout.panelSize.height, alignment: .topLeading)
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
     }
 }
 
-struct TileView: View, Equatable {
-    let window: WindowInfo
-    let image: CGImage?
-    let profile: String?
-    let thumbSize: CGSize
-    /// Side of the app icon badge on the thumbnail's corner.
-    let badgeSize: CGFloat
-    let titleHeight: CGFloat
-    let iconsOnly: Bool
-    let selected: Bool
-    /// The close / quit button, shown while the pointer is over this tile.
-    let button: TileButton?
-
-    static func == (a: TileView, b: TileView) -> Bool {
-        a.window == b.window && a.image === b.image && a.profile == b.profile && a.thumbSize == b.thumbSize
-            && a.badgeSize == b.badgeSize
-            && a.titleHeight == b.titleHeight && a.iconsOnly == b.iconsOnly && a.selected == b.selected
-            && a.button == b.button
-    }
+struct TileView: View {
+    let tile: TileModel
 
     var body: some View {
+        let window = tile.window
+        let thumbSize = tile.thumbSize
+        let selected = tile.selected
         VStack(spacing: 0) {
             thumbnail
                 .frame(width: thumbSize.width, height: thumbSize.height)
                 .overlay(alignment: .bottomTrailing) {
-                    if let profile {
+                    if let profile = tile.profile {
                         Text(profile)
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(.black)
@@ -74,22 +46,22 @@ struct TileView: View, Equatable {
                     }
                 }
                 .overlay(alignment: .bottomLeading) {
-                    if !iconsOnly, image != nil, let icon = window.icon {
+                    if !tile.iconsOnly, tile.image != nil, let icon = window.icon {
                         Image(nsImage: icon)
                             .resizable()
-                            .frame(width: badgeSize, height: badgeSize)
+                            .frame(width: tile.badgeSize, height: tile.badgeSize)
                             .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
                             .offset(x: -4, y: 6)
                     }
                 }
 
-            if titleHeight > 0 {
+            if tile.titleHeight > 0 {
                 Text(window.title)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.primary.opacity(selected ? 1 : 0.7))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .frame(width: thumbSize.width, height: titleHeight, alignment: .bottom)
+                    .frame(width: thumbSize.width, height: tile.titleHeight, alignment: .bottom)
             }
         }
         .padding(SwitcherLayout.tileInset)
@@ -106,14 +78,17 @@ struct TileView: View, Equatable {
                 .animation(.easeOut(duration: 0.12), value: selected)
         }
         .overlay(alignment: .topTrailing) {
-            if let button {
-                button.padding(SwitcherLayout.buttonInset)
+            if let button = tile.button {
+                TileButton(state: button).padding(SwitcherLayout.buttonInset)
             }
         }
+        .position(x: tile.frame.midX, y: tile.frame.midY)
     }
 
     @ViewBuilder private var thumbnail: some View {
-        if iconsOnly {
+        let window = tile.window
+        let thumbSize = tile.thumbSize
+        if tile.iconsOnly {
             if let icon = window.icon {
                 Image(nsImage: icon)
                     .resizable()
@@ -135,7 +110,7 @@ struct TileView: View, Equatable {
                             .shadow(color: .black.opacity(0.3), radius: 4, y: 2)
                     }
                 }
-        } else if let image {
+        } else if let image = tile.image {
             Image(decorative: image, scale: 2)
                 .resizable()
                 .interpolation(.high)
@@ -160,10 +135,10 @@ struct TileView: View, Equatable {
 /// Round button in a hovered tile's corner: ✕ closes the window, or with the quit
 /// modifier held, ⏻ quits the app. Its position matches `SwitcherLayout.buttonFrame`.
 struct TileButton: View, Equatable {
-    let hot: Bool
-    let quit: Bool
+    let state: TileButtonState
 
     var body: some View {
+        let hot = state.hot, quit = state.quit
         Image(systemName: quit ? "power" : "xmark")
             .font(.system(size: 9, weight: .bold))
             .foregroundStyle(.black)
