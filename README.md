@@ -134,6 +134,10 @@ falls back to ad-hoc signing, and you'll need to re-grant after each rebuild. Se
 - In secure text fields (e.g. password inputs), macOS hides keystrokes from apps.
   ⌘⇥, ⌘⇧⇥ and ⇥-cycling still work, and so do ⌘+Esc / ⌘+↩ / ⌘+arrows while ⌘ is
   held. Glance never reads what you type.
+- While macOS's screen-sharing window picker is open (Chrome, Meet and others use
+  it to choose a window to share), the switcher still appears and works from the
+  keyboard, but the picker owns the mouse: it highlights the switcher as a window
+  you could share, and clicks on it don't reach Glance.
 - Lists windows on every Space, including full-screen apps. Minimized windows and
   hidden apps (⌘H) aren't listed one by one: each such app gets a single app
   tile instead. Inactive native tabs aren't listed.

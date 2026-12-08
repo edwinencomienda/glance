@@ -19,8 +19,22 @@ final class SwitcherPanel: NSPanel {
     /// always fades out fully before the window edge instead of being clipped.
     static let shadowMargin: CGFloat = (shadowRadius * 2 + shadowOffsetY + 6).rounded(.up)
 
+    /// Above other apps' windows, panels and menus.
+    static let normalLevel = NSWindow.Level.popUpMenu
+    /// While macOS's screen-sharing window picker is up (the bar Chrome, Meet and
+    /// others open to choose a window), the window server keeps other apps' windows
+    /// at the main-menu level (24) and above off screen. One level below still sits
+    /// over the Dock, floating windows and modal panels, and the picker allows it.
+    static let pickerSafeLevel = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue - 1)
+    /// When to confirm the panel made it on screen. Straight after ordering in,
+    /// every check still reports the window as hidden; the window server's own flag
+    /// is current about 2 ms later (20 ms on the first show).
+    private static let visibilityCheckDelay: TimeInterval = 0.1
+
     private let chrome = PanelChrome()
     private let mouse = MouseCatcher()
+    /// One-shot, only while the panel is shown.
+    private var visibilityCheck: Timer?
 
     init(model: SwitcherModel,
          onHover: @escaping (CGPoint) -> Void,
@@ -29,7 +43,7 @@ final class SwitcherPanel: NSPanel {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                    backing: .buffered, defer: false)
         isFloatingPanel = true
-        level = .popUpMenu
+        level = Self.normalLevel
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
@@ -54,6 +68,26 @@ final class SwitcherPanel: NSPanel {
         contentView = root
     }
 
+    /// If the window server kept the shown panel off screen (the sharing picker),
+    /// drops it to the highest level the picker allows. `show` puts it back at
+    /// `normalLevel` the next time.
+    private func stayOnScreen() {
+        guard isVisible, level != Self.pickerSafeLevel, !isOnScreen else { return }
+        level = Self.pickerSafeLevel
+        orderFrontRegardless()
+    }
+
+    /// Whether the window server is drawing the panel. `isVisible` only says it
+    /// was ordered in.
+    private var isOnScreen: Bool {
+        var ids = [UnsafeRawPointer(bitPattern: windowNumber)]
+        guard let array = ids.withUnsafeMutableBufferPointer({ CFArrayCreate(nil, $0.baseAddress, 1, nil) }),
+              let info = (CGWindowListCreateDescriptionFromArray(array) as? [[String: Any]])?.first
+        else { return true } // can't tell: leave the panel alone
+        // The window server leaves the key out for windows that aren't on screen.
+        return info[kCGWindowIsOnscreen as String] as? Bool ?? false
+    }
+
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
@@ -76,10 +110,19 @@ final class SwitcherPanel: NSPanel {
                  display: false)
         chrome.frame = CGRect(x: m, y: m, width: size.width, height: size.height)
         alphaValue = 1
+        level = Self.normalLevel
         orderFrontRegardless()
+        visibilityCheck?.invalidate()
+        let timer = Timer(timeInterval: Self.visibilityCheckDelay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.stayOnScreen() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        visibilityCheck = timer
     }
 
     override func orderOut(_ sender: Any?) {
+        visibilityCheck?.invalidate()
+        visibilityCheck = nil
         super.orderOut(sender)
         chrome.content.state = .inactive
     }

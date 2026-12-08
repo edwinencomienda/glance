@@ -7,6 +7,12 @@ for how releases are made.
 
 ## [Unreleased]
 
+### Fixed
+
+- The switcher now appears while macOS's screen-sharing window picker is open (as
+  used by Chrome and Meet to share a window). Before, ⌘⇥ did nothing visible there.
+  The picker keeps the mouse, so use the keyboard to switch.
+
 ## [1.4.1] - 2026-12-04
 
 ### Changed
