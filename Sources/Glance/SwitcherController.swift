@@ -115,9 +115,16 @@ final class SwitcherController {
     private var sessionID = 0
     private var lastAction: (action: Action, source: Source, time: TimeInterval)?
     private var nativeObservers: [NSObjectProtocol] = []
+    /// While macOS's screen-sharing picker is open, ⌘⇥ is handed to the native
+    /// switcher: our triggers are off and the tap lets everything through.
+    private var pickerHandoff = false
+    /// Checks whether the picker has closed; runs only during a handoff.
+    private var pickerWatch: Timer?
+    private static let pickerWatchInterval: TimeInterval = 0.5
 
     func start() -> Bool {
         _ = panel // build the view hierarchy now, not on first ⌘⇥
+        panel.onHiddenByPicker = { [weak self] in self?.handOffToNative() ?? false }
         guard tap.start() else { return false }
         hotkeys.onPress = { [weak self] id in
             MainActor.assumeIsolated {
@@ -157,6 +164,9 @@ final class SwitcherController {
     /// switcher, so that's disabled; ⌥⇥ leaves the native one alone.
     func applyShortcut() {
         close()
+        pickerWatch?.invalidate()
+        pickerWatch = nil
+        pickerHandoff = false
         for (action, _, _) in Self.triggerHotkeys + Self.appHotkeys { hotkeys.unregister(id: action.rawValue) }
         shortcut = settings.shortcut
         appWindowsShortcut = settings.appWindowsShortcut
@@ -173,9 +183,52 @@ final class SwitcherController {
         NativeSwitcher.setWindowCyclingEnabled(true)
     }
 
+    // MARK: - Screen-sharing picker
+
+    /// The picker hid the panel: close it and let macOS handle ⌘⇥ until the picker
+    /// closes. If ⌘ is still held, the ⇥ is replayed so the native switcher gets
+    /// this press too. Only for ⌘⇥; with ⌥⇥ the native switcher is already on.
+    private func handOffToNative() -> Bool {
+        guard shortcut == .commandTab, isActive, !pickerHandoff else { return false }
+        close()
+        pickerHandoff = true
+        for (action, _, _) in Self.triggerHotkeys + Self.appHotkeys { hotkeys.unregister(id: action.rawValue) }
+        NativeSwitcher.setEnabled(true)
+        NativeSwitcher.setWindowCyclingEnabled(true)
+
+        let timer = Timer(timeInterval: Self.pickerWatchInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.pickerHandoff, !WindowList.isSharingPickerOpen else { return }
+                self.applyShortcut() // ends the handoff
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pickerWatch = timer
+
+        let flags = CGEventSource.flagsState(.combinedSessionState)
+        if flags.contains(.maskCommand) {
+            let reverse = flags.contains(.maskShift)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                Self.postTab(flags: reverse ? [.maskCommand, .maskShift] : .maskCommand)
+            }
+        }
+        return true
+    }
+
+    private static func postTab(flags: CGEventFlags) {
+        let source = CGEventSource(stateID: .hidSystemState)
+        for down in [true, false] {
+            guard let event = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(Key.tab), keyDown: down)
+            else { return }
+            event.flags = flags
+            event.post(tap: .cghidEventTap)
+        }
+    }
+
     // MARK: - Keyboard
 
     private func handle(_ type: CGEventType, _ event: CGEvent) -> Bool {
+        if pickerHandoff { return false }
         let flags = event.flags
         switch type {
         case .flagsChanged:

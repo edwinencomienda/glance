@@ -336,6 +336,16 @@ enum WindowList {
         }
     }
 
+    /// Whether macOS's screen-sharing window picker is on screen (Control Center's
+    /// "SharedContentPicker" windows). Window names need Screen Recording access;
+    /// without it this reports `false`.
+    static var isSharingPickerOpen: Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                    kCGNullWindowID) as? [[String: Any]]
+        else { return false }
+        return list.contains { ($0[kCGWindowName as String] as? String)?.hasPrefix("SharedContentPicker") == true }
+    }
+
     /// The front-most on-screen window of an app, if any.
     static func frontmostWindow(of pid: pid_t) -> CGWindowID? {
         guard let raw = CGWindowListCopyWindowInfo(

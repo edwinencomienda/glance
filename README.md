@@ -135,9 +135,11 @@ falls back to ad-hoc signing, and you'll need to re-grant after each rebuild. Se
   ⌘⇥, ⌘⇧⇥ and ⇥-cycling still work, and so do ⌘+Esc / ⌘+↩ / ⌘+arrows while ⌘ is
   held. Glance never reads what you type.
 - While macOS's screen-sharing window picker is open (Chrome, Meet and others use
-  it to choose a window to share), the switcher still appears and works from the
-  keyboard, but the picker owns the mouse: it highlights the switcher as a window
-  you could share, and clicks on it don't reach Glance.
+  it to choose a window to share), ⌘⇥ brings up the native macOS app switcher
+  instead of Glance's. The first ⌘⇥ there takes a moment longer while Glance
+  notices the picker, and Glance takes ⌘⇥ back once the picker closes. With the
+  ⌥⇥ shortcut, Glance's switcher appears there and works from the keyboard, but
+  the picker owns the mouse.
 - Lists windows on every Space, including full-screen apps. Minimized windows and
   hidden apps (⌘H) aren't listed one by one: each such app gets a single app
   tile instead. Inactive native tabs aren't listed.

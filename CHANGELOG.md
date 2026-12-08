@@ -9,9 +9,11 @@ for how releases are made.
 
 ### Fixed
 
-- The switcher now appears while macOS's screen-sharing window picker is open (as
-  used by Chrome and Meet to share a window). Before, ⌘⇥ did nothing visible there.
-  The picker keeps the mouse, so use the keyboard to switch.
+- ⌘⇥ works again while macOS's screen-sharing window picker is open (as used by
+  Chrome and Meet to share a window). Before, it did nothing visible there. Glance
+  now hands ⌘⇥ to the native macOS switcher until the picker closes, then takes it
+  back. With the ⌥⇥ shortcut, Glance's switcher appears there and works from the
+  keyboard.
 
 ## [1.4.1] - 2026-12-04
 

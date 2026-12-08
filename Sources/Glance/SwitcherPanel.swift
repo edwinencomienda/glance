@@ -35,6 +35,10 @@ final class SwitcherPanel: NSPanel {
     private let mouse = MouseCatcher()
     /// One-shot, only while the panel is shown.
     private var visibilityCheck: Timer?
+    /// Called when the sharing picker keeps the shown panel off screen. Returns
+    /// `true` if it handled that (handing ⌘⇥ to macOS); otherwise the panel drops
+    /// to `pickerSafeLevel`.
+    var onHiddenByPicker: (() -> Bool)?
 
     init(model: SwitcherModel,
          onHover: @escaping (CGPoint) -> Void,
@@ -73,6 +77,7 @@ final class SwitcherPanel: NSPanel {
     /// `normalLevel` the next time.
     private func stayOnScreen() {
         guard isVisible, level != Self.pickerSafeLevel, !isOnScreen else { return }
+        if onHiddenByPicker?() == true { return }
         level = Self.pickerSafeLevel
         orderFrontRegardless()
     }

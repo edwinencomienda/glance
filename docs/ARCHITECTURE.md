@@ -46,7 +46,7 @@ whole design is built around one goal: **⌘⇥ must feel instant.**
 | `ThumbnailService.swift` | ScreenCaptureKit screenshots at display pixel size, captured with bounded concurrency (up to 6 at a time in MRU order) and cached per `CGWindowID` alongside reusable `SCContentFilter`s. Starts when the panel appears (never on a quick tap) and cancels on close. Already-cached filters capture immediately with zero `SCShareableContent` wait; newly seen on-screen windows use fast `onScreenWindowsOnly: true`, falling back to `onScreenWindowsOnly: false` only for newly seen other-Space windows. Caches are pruned against every listed window (`live`), and cleared in "App icons" mode. |
 | `SwitcherModel.swift` | `@Observable` model with per-tile `TileModel` objects (so selection, hover, quit-modifier, thumbnail and profile updates re-render only the 1–2 affected tiles without re-evaluating the grid), plus `SwitcherLayout`: grid sizing, panel size, tile and close-button frames, hit-testing (`hit(at:)` tells a tile from its button). In icon mode (`iconsOnly`) the "thumb" area is the icon, about 60% of a narrower tile. |
 | `SwitcherView.swift` | SwiftUI grid. Tiles are placed at `SwitcherLayout.tileFrame` and keyed by window id, so a closed tile scales and fades out while the rest slide into place. Each `TileView` observes only its own `TileModel`, keeping selection, hover and thumbnail updates O(1). `TileButton` is the white close / quit button on the hovered tile. |
-| `SwitcherPanel.swift` | Borderless, non-activating `NSPanel`. The system window shadow is off (it leaves a hard rim on a masked borderless window). Instead the window is `shadowMargin` larger on each side, and `PanelChrome` draws a soft layer shadow into that margin (the margin is derived from the shadow radius and offset, so the blur never gets clipped into a hard edge), then a `.popover` `NSVisualEffectView` clipped to 22 pt continuous corners (set `.inactive` while ordered out), then an appearance-aware hairline. All three use one continuous path (cached per bounds), and everything follows the system light/dark appearance. `resize(to:duration:)` animates the panel around its centre when tiles are closed. It shows at the `.popUpMenu` level; 0.1 s after appearing it checks the window server's on-screen flag once and, if it's off screen (the screen-sharing picker, see below), drops to `pickerSafeLevel` (23). `MouseCatcher` turns mouse input into hover/click via an always-active tracking area. It's also a drag destination that reports drag hover positions but never accepts a drop. |
+| `SwitcherPanel.swift` | Borderless, non-activating `NSPanel`. The system window shadow is off (it leaves a hard rim on a masked borderless window). Instead the window is `shadowMargin` larger on each side, and `PanelChrome` draws a soft layer shadow into that margin (the margin is derived from the shadow radius and offset, so the blur never gets clipped into a hard edge), then a `.popover` `NSVisualEffectView` clipped to 22 pt continuous corners (set `.inactive` while ordered out), then an appearance-aware hairline. All three use one continuous path (cached per bounds), and everything follows the system light/dark appearance. `resize(to:duration:)` animates the panel around its centre when tiles are closed. It shows at the `.popUpMenu` level; 0.1 s after appearing it checks the window server's on-screen flag once and, if it's off screen (the screen-sharing picker, see below), tells the controller, which hands ⌘⇥ to macOS; with ⌥⇥ the panel drops to `pickerSafeLevel` (23) instead. `MouseCatcher` turns mouse input into hover/click via an always-active tracking area. It's also a drag destination that reports drag hover positions but never accepts a drop. |
 | `WindowFocus.swift` | Focuses Glance's own windows directly with `makeKeyAndOrderFront`. For other apps' windows it focuses one exact window: SkyLight `_SLPSSetFrontProcessWithOptions` and the make-key event records, then sets AX main and raises the window, which switches Spaces when needed. Prefetches AX elements for other-Space windows on a separate cancellable queue (so `focus` never waits behind prefetching). `close` presses a window's AX close button on its own queue, and `quit` calls `NSRunningApplication.terminate()`; both let the app ask to save changes. Choosing an app tile calls `restore`: a hidden app is unhidden and activated; otherwise `NSWorkspace.openApplication` sends the running app the Dock's "reopen" event, so it restores a minimized window or opens a new one (public APIs, no AX). Also toggles the native ⌘⇥ symbolic hotkeys, and ⌘` (symbolic hotkey 27) while the same-app switcher replaces it, remembering the wanted state so `NativeSwitcher.reassert()` can undo the system turning them back on. |
 | `AXWindowResolver.swift` | Maps a `CGWindowID` to its AX element: tries `kAXWindowsAttribute` first (caching every discovered window of that app in one pass), then falls back to scanning `_AXUIElementCreateWithRemoteToken` element ids, needed for windows on other Spaces. Prefetch batches windows by pid so a single scan resolves every other-Space window of an app, checks cancellation every 32 steps, and caches misses for 15 s (explicit focus/close always retries). Elements are matched to windows with `_AXUIElementGetWindow`; both are loaded with `dlsym`, and if either is missing lookups fail and focusing falls back to `activate()`. Cached behind a lock, so the focus, prefetch and close queues can all use it; 200 ms scan budget; 100 ms per-call timeout. |
 
@@ -148,12 +148,24 @@ whole design is built around one goal: **⌘⇥ must feel instant.**
   The panel still opens at 101, so nothing changes outside the picker. A one-shot
   timer 0.1 s after it's shown (in the run loop's common modes) reads
   `kCGWindowIsOnscreen` for the panel alone (the key is absent when it's off
-  screen) and, if it's off screen, drops it to level 23, still above the Dock and
-  floating windows. Checking straight after ordering in doesn't work: both that
-  flag and `occlusionState` still describe the hidden panel (the flag catches up in
-  about 2 ms, 20 ms on the first show; occlusion takes 16 to 40 ms). The picker
-  treats the panel as a window to share and takes the mouse, even with
-  `sharingType = .none`, so it's keyboard-only there.
+  screen). Checking straight after ordering in doesn't work: both that flag and
+  `occlusionState` still describe the hidden panel (the flag catches up in about
+  2 ms, 20 ms on the first show; occlusion takes 16 to 40 ms). If the panel is off
+  screen, the picker is open:
+  - **⌘⇥: hand off to macOS.** The controller closes the switcher, turns the
+    native ⌘⇥, ⌘⇧⇥ and ⌘` hotkeys back on, unregisters its Carbon triggers and
+    lets the tap pass every event through. If ⌘ is still held, it posts the ⇥
+    again (50 ms later, at the HID level) so the native switcher gets this press.
+    Glance's own panel could be dropped to level 23 instead, but the picker treats
+    it as a window to share and takes its clicks, even with `sharingType = .none`.
+    While handed off, a 0.5 s timer checks
+    whether Control Center's "SharedContentPicker" windows are still on screen
+    (names need Screen Recording; without it the check says closed, which ends
+    the handoff). Once they're gone, `applyShortcut()` takes ⌘⇥ back. The timer
+    runs only during a handoff, never at idle.
+  - **⌥⇥: drop a level.** The native switcher is already on, so the panel drops
+    to level 23, still above the Dock and floating windows, and works from the
+    keyboard there.
 - **The panel never becomes key.** Keyboard input comes from the event tap, so the
   frontmost app keeps focus until you commit, and dismissing restores nothing.
 - **Show delay (70 ms).** A quick tap commits before the panel is ever ordered in.
@@ -174,5 +186,7 @@ whole design is built around one goal: **⌘⇥ must feel instant.**
 - Recency within an app on another Space is only as fresh as its last app
   activation (we don't run per-app AX observers, to keep idle cost at zero).
 - The shortcut is limited to ⌘⇥ or ⌥⇥; there's no arbitrary shortcut recorder.
-- While the screen-sharing picker is open, the switcher can't be used with the
-  mouse (see "Screen-sharing picker" above); the keyboard works.
+- While the screen-sharing picker is open, ⌘⇥ shows the native app switcher
+  (apps, not windows), and the first press there takes about 0.1 s longer. With
+  ⌥⇥, Glance's switcher works there from the keyboard only (see "Screen-sharing
+  picker" above).
