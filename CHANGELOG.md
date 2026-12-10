@@ -7,6 +7,8 @@ for how releases are made.
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-10
+
 ### Fixed
 
 - ⌘⇥ works again while macOS's screen-sharing window picker is open (as used by
@@ -152,7 +154,8 @@ The first release.
 - Menu bar icon and app icon (Icon Composer, full-size on macOS 26).
 - Clean panel that follows light and dark mode, with a soft shadow.
 
-[Unreleased]: https://github.com/edwinencomienda/glance/compare/v1.4.1...HEAD
+[Unreleased]: https://github.com/edwinencomienda/glance/compare/v1.4.2...HEAD
+[1.4.2]: https://github.com/edwinencomienda/glance/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/edwinencomienda/glance/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/edwinencomienda/glance/compare/v1.3.1...v1.4.0
 [1.3.1]: https://github.com/edwinencomienda/glance/compare/v1.3.0...v1.3.1
